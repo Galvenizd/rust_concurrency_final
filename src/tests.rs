@@ -309,3 +309,118 @@ fn compare_solution_with_baseline() {
         100.0 * (baseline - candidate) / baseline
     );
 }
+
+// ---------------------------------------------------------------------------
+// my tests for the three bugs the team reported. I checked that each one
+// fails on the old code and passes now.
+// ---------------------------------------------------------------------------
+
+fn task(id: u32, cpu_cost: u32, duration_ms: u64) -> Task {
+    Task {
+        id,
+        kind: if cpu_cost == 35 {
+            TaskKind::Cpu
+        } else {
+            TaskKind::Io
+        },
+        duration_ms,
+        cpu_cost,
+    }
+}
+
+// most jobs (and most total cost) that were actually running at the same
+// moment, worked out from the start/finish times
+fn peak_executing(report: &RunReport) -> (usize, u32) {
+    let mut peak = (0, 0);
+    for probe in &report.tasks {
+        let at = probe.start;
+        let running = report
+            .tasks
+            .iter()
+            .filter(|t| t.start <= at && at < t.finish);
+        let (count, cost) = running.fold((0, 0), |(n, c), t| (n + 1, c + t.cpu_cost));
+        peak = (peak.0.max(count), peak.1.max(cost));
+    }
+    peak
+}
+
+// "feels like only 1 worker is running". workers held the channel lock while
+// running their job so everything ran one at a time
+#[test]
+fn regression_workers_run_jobs_in_parallel() {
+    let jobs = (1..=8).map(|id| task(id, 10, 200)).collect();
+    let report = run_tasks(jobs, Duration::ZERO);
+    assert_eq!(report.counters.completed, 8);
+    let (peak_jobs, _) = peak_executing(&report);
+    assert!(peak_jobs >= 6, "only {peak_jobs} jobs ever ran at once");
+    // one at a time would be 1.6s, all 8 together should be ~0.2s
+    assert!(
+        report.makespan() < Duration::from_millis(800),
+        "makespan {:?}",
+        report.makespan()
+    );
+}
+
+// "budget goes over 100 when lots of jobs show up". budget only got counted
+// when a job started, so jobs waiting in the channel didn't count and the
+// manager kept sending more.
+// heads up: on the old code this one passed anyway, because the 1-worker bug
+// made everything run one at a time. with only that bug fixed it fails
+#[test]
+fn regression_burst_of_expensive_jobs_respects_budget() {
+    let jobs = (1..=16)
+        .map(|id| task(id, if id % 2 == 0 { 35 } else { 10 }, 30))
+        .collect();
+    let report = run_tasks(jobs, Duration::ZERO);
+    assert_eq!(report.counters.completed, 16);
+    assert!(report.counters.peak_cpu <= CPU_BUDGET);
+    let (_, peak_cost) = peak_executing(&report);
+    assert!(
+        peak_cost <= CPU_BUDGET,
+        "{peak_cost} budget executing at once"
+    );
+    for sample in &report.samples {
+        assert!(sample.counters.cpu_reserved <= CPU_BUDGET);
+    }
+}
+
+#[test]
+fn regression_dispatch_reserves_cost_before_the_worker_starts() {
+    let mut counters = Counters::default();
+    Solution::on_dispatch(&mut counters, &task(1, 35, 10));
+    Solution::on_dispatch(&mut counters, &task(2, 35, 10));
+    // nothing started yet but both should already be using their budget
+    assert_eq!(counters.cpu_reserved, 70);
+    assert_eq!(counters.peak_cpu, 70);
+    let free = Solution::free_cap(&counters);
+    assert_eq!((free.slots, free.budget), (NUM_WORKERS - 2, 30));
+    Solution::on_start(&mut counters, &task(1, 35, 10));
+    assert_eq!(counters.cpu_reserved, 70, "start must not reserve again");
+    assert_eq!(counters.started, 1);
+}
+
+// "jobs stop running if there's a quiet pause". the manager quit as soon as
+// everything that had come in was done, even though more jobs were coming
+#[test]
+fn regression_manager_keeps_running_through_a_quiet_period() {
+    let jobs = (1..=4).map(|id| task(id, 10, 10)).collect();
+    let arrivals = [0, 0, 150, 160].map(Duration::from_millis).to_vec();
+    let report = run_tasks_at(jobs, arrivals);
+    assert_eq!(report.counters.arrived, 4);
+    assert_eq!(report.counters.completed, 4);
+    assert_eq!(report.tasks.len(), 4);
+}
+
+#[test]
+fn regression_stop_needs_closed_arrivals_and_an_empty_policy() {
+    let all_done = Counters {
+        arrived: 3,
+        dispatched: 3,
+        started: 3,
+        completed: 3,
+        ..Counters::default()
+    };
+    assert!(!Solution::should_stop(&all_done, true, false));
+    assert!(!Solution::should_stop(&all_done, false, true));
+    assert!(Solution::should_stop(&all_done, true, true));
+}
