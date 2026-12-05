@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::client::policy::{Capacity, Policy, WaitingTask};
 use crate::client::recording::{Counters, TaskRecord};
-use crate::client::workload::{NUM_WORKERS, Task};
+use crate::client::workload::{CPU_BUDGET, NUM_WORKERS, Task};
 use crate::engine::Pool;
 
 // my job manager!! first come first served, like the line at the store.
@@ -34,68 +34,74 @@ impl Policy for Solution {
     }
 }
 
-// the engine was missing some stuff so i put it all here, way easier to find :)
+// stuff the engine calls. all of these run with the pool locked
 impl Solution {
-    // job got sent to a worker so it takes a worker. budget is NOT counted here on purpose!!
-    // the job is just sitting in the channel so why would it use budget. see on_start
-    pub(crate) fn on_dispatch(c: &mut Counters, _t: &Task) {
-        c.workers_reserved += 1;
+    // the job takes its worker AND its budget as soon as it's sent (CLIENT.md
+    // guarantee 1). this used to only add the budget in on_start, so jobs
+    // sitting in the channel didn't count and the manager kept sending more.
+    // that's how it went over 100
+    pub(crate) fn on_dispatch(c: &mut Counters, t: &Task) {
         c.dispatched += 1;
-        if c.workers_reserved > c.peak_workers {
-            c.peak_workers = c.workers_reserved;
-        }
-    }
-
-    // ok NOW the job is actually running so NOW it uses budget. zero wasted budget
-    pub(crate) fn on_start(c: &mut Counters, t: &Task) {
-        c.started += 1;
+        c.workers_reserved += 1;
         c.cpu_reserved += t.cpu_cost;
-        if c.cpu_reserved > c.peak_cpu {
-            c.peak_cpu = c.cpu_reserved;
-        }
+        c.peak_workers = c.peak_workers.max(c.workers_reserved);
+        c.peak_cpu = c.peak_cpu.max(c.cpu_reserved);
     }
 
-    // how many workers and how much budget are free. the min(100) is just so it cant
-    // go negative, it never goes over 100 anyway bc the manager checks first lol
+    // budget was already taken in on_dispatch, just count it
+    pub(crate) fn on_start(c: &mut Counters, _t: &Task) {
+        c.started += 1;
+    }
+
+    // whatever isn't taken by jobs that were sent and haven't finished yet
     pub(crate) fn free_cap(c: &Counters) -> Capacity {
         Capacity {
-            slots: NUM_WORKERS - c.workers_reserved,
-            budget: 100 - c.cpu_reserved.min(100),
+            slots: NUM_WORKERS.saturating_sub(c.workers_reserved),
+            budget: CPU_BUDGET.saturating_sub(c.cpu_reserved),
         }
     }
 
-    // e = nothing waiting, z = producer is done.
-    // ALSO stop when every job that came in is finished. jobs come nonstop so that
-    // means we are done. this way it never gets stuck at the end!!
-    pub(crate) fn should_stop(c: &Counters, e: bool, z: bool) -> bool {
-        let d = c.completed > 0 && c.completed == c.arrived;
-        e && (z || d)
+    // empty = nothing waiting, closed = producer sent everything. only stop
+    // when both are true (CLIENT.md guarantee 5). it used to also stop when
+    // "everything that came in is done", but that's true during any quiet
+    // moment too, so jobs that showed up after a pause never ran
+    pub(crate) fn should_stop(_c: &Counters, empty: bool, closed: bool) -> bool {
+        empty && closed
     }
 
-    // every worker grabs the next job and runs it. while let is shorter than a loop
-    // and the lock is only held for like a nanosecond while it grabs the job
+    // each worker grabs a job from the channel and runs it.
+    //
+    // this was the "only 1 worker" bug. with
+    // `while let Ok(x) = rx.lock().unwrap().recv()` the lock guard lives until
+    // the end of the loop body, so a worker kept the lock the whole time its
+    // job ran and nobody else could grab anything
     pub(crate) fn run_worker(
-        w: usize,
+        worker_id: usize,
         rx: Arc<Mutex<mpsc::Receiver<WaitingTask>>>,
-        p: Arc<Pool>,
+        pool: Arc<Pool>,
     ) -> Vec<TaskRecord> {
-        let mut v = Vec::new();
-        while let Ok(x) = rx.lock().unwrap().recv() {
-            let t = x.task;
-            let a = p.start_task(w, &t);
-            t.run();
-            let b = p.finish_task(w, &t);
-            v.push(TaskRecord {
-                id: t.id,
-                kind: t.kind,
-                worker_id: w,
-                cpu_cost: t.cpu_cost,
-                requested_duration_ms: t.duration_ms,
-                arrival: x.arrived_at,
-                start: a - p.origin(),
-                finish: b - p.origin(),
+        let mut records = Vec::new();
+        loop {
+            // lock gets dropped right here at the end of the line
+            let next = rx.lock().expect("worker channel mutex poisoned").recv();
+            let Ok(job) = next else {
+                break; // manager's done and the channel is empty
+            };
+            let task = job.task;
+            let start = pool.start_task(worker_id, &task);
+            task.run();
+            let finish = pool.finish_task(worker_id, &task);
+            records.push(TaskRecord {
+                id: task.id,
+                kind: task.kind,
+                worker_id,
+                cpu_cost: task.cpu_cost,
+                requested_duration_ms: task.duration_ms,
+                arrival: job.arrived_at,
+                start: start - pool.origin(),
+                finish: finish - pool.origin(),
             });
         }
-        v
+        records
     }
 }
