@@ -1,43 +1,58 @@
 # CYCLES.md
 
-## Cycle 0: Identifying the problems
+## 0. Perplexity
 
-When I first tested the original code, 7 out of the client's 17 tests were failing. After looking into the issues, I found that all three complaints from the team were valid bugs in `solution.rs`.
+When I started, 7 of the client's 17 tests were failing, and the team had three complaints about the engine. Before changing anything I wanted to know:
 
-## Cycle 1: Fixing the bugs
+- Why was only one worker running at a time?
+- Why was the budget going over 100?
+- Why was the manager stopping when more jobs were still coming?
+- Was FIFO really the best way to schedule jobs?
 
-I started by addressing the three main issues:
+## 1. Comprehension
 
-- **Only one worker running:** The worker was holding onto the channel lock while executing a job, which prevented other workers from picking up work. I changed it so the lock is released before the job runs.
-- **Budget going over 100:** The budget was being counted when a job started instead of when it was sent. I moved the accounting to the point where jobs are dispatched.
-- **Manager stopping after a pause:** The manager would shut down once all currently received jobs were finished, even if more jobs were still on the way. I changed it so it waits until all jobs have arrived before stopping.
+After going through `solution.rs`, I found all three complaints were real bugs:
 
-I also added a test for each issue. After these changes, all of the client's tests were passing.
+- Workers held the channel lock while running a job, so no other worker could grab one.
+- The budget was counted when a job started instead of when it was sent, so it could go over the limit.
+- The manager stopped once the jobs it had were done, even if more were coming.
 
-## Cycle 2: Finding the bottleneck
+I also looked at how CPU and IO jobs use resources. A typical run needs about 3,500 budget-seconds but only about 200 worker-seconds. So the budget is what limits performance, not the number of workers.
 
-Once the bugs were fixed, I started looking at what was actually limiting performance. The main finding was that the budget runs out much faster than the workers do. A typical run needs around 3,500 budget-seconds but only about 200 worker-seconds, so making better use of the available budget became the main priority.
+## 2. Engagement
 
-The original FIFO approach was not always making the best use of that budget. For example, a CPU job at the front of the queue could block IO jobs that were ready to run and had enough available budget. The same problem could happen when one type of job had plenty of work left while the other type was running low.
+### Attempt 1: Fixing the bugs
 
-## Cycle 3: Testing different scheduling approaches
+- Workers now let go of the lock before running a job.
+- The budget is counted when a job is sent.
+- The manager waits until all jobs have arrived before stopping.
 
-I built a simulation of the engine so I could test different scheduling policies across a variety of workloads before settling on one.
+I added a test for each one. After that, all of the client's tests passed.
 
-Here are some of the approaches I tried:
+### Consultation 1: Talking with Thomas
 
-- **Oldest job that fits:** This ended up being slower than FIFO.
-- **CPU first:** Improved average performance, but caused some workloads to run significantly slower.
-- **Longest job first:** Improved overall speed, but made shorter jobs wait too long.
-- **Alternating CPU and IO capacity:** I tested switching between a 2 CPU + 3 IO allocation and a 1 CPU + 6 IO allocation depending on which type of job had more work waiting.
+Before changing the scheduling, I asked Thomas what he had worked on and tried. I wanted to understand why things were done the way they were and avoid redoing work that was already done.
 
-The last approach gave me the best balance. It was around 9% faster on average without making any of the tested workloads slower. I decided to move forward with it.
+### Attempt 2: Trying different scheduling approaches
 
-## Cycle 4: Implementation and testing
+With the bugs fixed, I moved on to speed. FIFO can cause extra waiting: if a CPU job at the front doesn't fit in the budget, it blocks IO jobs behind it that could run.
 
-After choosing the scheduling policy, I implemented it in `solution.rs`. I also added tests to make sure the scheduler stayed within the resource limits and performed better than the original `Baseline`.
+I tried a few approaches:
 
-I then ran both versions using the same workloads to compare their actual execution times.
+- **Oldest job that fits:** slower than FIFO.
+- **CPU first:** faster on average, but much slower on some workloads.
+- **Longest job first:** faster, but short jobs waited too long.
+- **Switching between 2 CPU + 3 IO and 1 CPU + 6 IO:** picks the mix based on which kind of job has more work waiting.
+
+The last one worked best. It was about 9% faster on average and wasn't slower on any workload I tested.
+
+### Implementation
+
+I went with the switching approach and built it in `solution.rs`. I added tests to make sure it stays within the limits and beats `Baseline`.
+
+## 3. Discourse
+
+I ran both versions on the same workloads. Results from five runs:
 
 | Baseline | Solution | Improvement |
 | -------- | -------- | ----------- |
@@ -47,6 +62,13 @@ I then ran both versions using the same workloads to compare their actual execut
 | 39.2 s   | 36.1 s   | 8.0%        |
 | 38.5 s   | 35.1 s   | 8.9%        |
 
-Across these runs, the new implementation was about 9% faster than the baseline. It also reduced average job waiting time.
+About 9% faster, and jobs spent less time waiting. All of the client's tests pass, and my tests check that the new policy stays within the limits.
 
-Overall, I was able to fix the original concurrency and scheduling issues, identify where the performance was being lost, and test different approaches before implementing the one that gave the best results. The final solution passes the client's tests and shows a consistent performance improvement over the original implementation.
+## 4. Reflections
+
+- Fixing the bugs didn't make the program fast. I only found the real bottleneck (the budget) after the tests were passing and I looked closer.
+- Talking with Thomas helped me understand the earlier decisions instead of changing things blindly.
+- Something can be faster on average and still be bad for some workloads. Switching mixes gave a better balance between CPU and IO jobs.
+- If I kept going, I'd test it on more kinds of workloads with different amounts of CPU and IO jobs.
+
+Overall, I fixed the bugs, figured out what was slowing things down, and made the engine about 9% faster.
