@@ -311,8 +311,8 @@ fn compare_solution_with_baseline() {
 }
 
 // ---------------------------------------------------------------------------
-// my tests for the three bugs the team reported. I checked that each one
-// fails on the old code and passes now.
+// Regression tests for the three reported bugs. Each one fails on the
+// original code and passes with the fix.
 // ---------------------------------------------------------------------------
 
 fn task(id: u32, cpu_cost: u32, duration_ms: u64) -> Task {
@@ -328,8 +328,8 @@ fn task(id: u32, cpu_cost: u32, duration_ms: u64) -> Task {
     }
 }
 
-// most jobs (and most total cost) that were actually running at the same
-// moment, worked out from the start/finish times
+// The most jobs, and the most total cost, running at the same moment,
+// based on the recorded start and finish times.
 fn peak_executing(report: &RunReport) -> (usize, u32) {
     let mut peak = (0, 0);
     for probe in &report.tasks {
@@ -344,8 +344,8 @@ fn peak_executing(report: &RunReport) -> (usize, u32) {
     peak
 }
 
-// "feels like only 1 worker is running". workers held the channel lock while
-// running their job so everything ran one at a time
+// "It feels like only 1 worker is running": each worker held the channel
+// lock while its job ran, so jobs ran one at a time.
 #[test]
 fn regression_workers_run_jobs_in_parallel() {
     let jobs = (1..=8).map(|id| task(id, 10, 200)).collect();
@@ -353,7 +353,7 @@ fn regression_workers_run_jobs_in_parallel() {
     assert_eq!(report.counters.completed, 8);
     let (peak_jobs, _) = peak_executing(&report);
     assert!(peak_jobs >= 6, "only {peak_jobs} jobs ever ran at once");
-    // one at a time would be 1.6s, all 8 together should be ~0.2s
+    // Run one at a time this takes 1.6 s; with 8 workers it takes about 0.2 s.
     assert!(
         report.makespan() < Duration::from_millis(800),
         "makespan {:?}",
@@ -361,11 +361,11 @@ fn regression_workers_run_jobs_in_parallel() {
     );
 }
 
-// "budget goes over 100 when lots of jobs show up". budget only got counted
-// when a job started, so jobs waiting in the channel didn't count and the
-// manager kept sending more.
-// heads up: on the old code this one passed anyway, because the 1-worker bug
-// made everything run one at a time. with only that bug fixed it fails
+// "The budget goes over 100 when lots of jobs show up": the budget was only
+// counted when a job started, so jobs waiting in the channel weren't counted
+// and the manager kept dispatching more.
+// On the original code this test still passes, because the single-worker bug
+// runs jobs one at a time. With only that bug fixed, it fails.
 #[test]
 fn regression_burst_of_expensive_jobs_respects_budget() {
     let jobs = (1..=16)
@@ -389,7 +389,7 @@ fn regression_dispatch_reserves_cost_before_the_worker_starts() {
     let mut counters = Counters::default();
     Solution::on_dispatch(&mut counters, &task(1, 35, 10));
     Solution::on_dispatch(&mut counters, &task(2, 35, 10));
-    // nothing started yet but both should already be using their budget
+    // Neither job has started, but both should already hold their budget.
     assert_eq!(counters.cpu_reserved, 70);
     assert_eq!(counters.peak_cpu, 70);
     let free = Solution::free_cap(&counters);
@@ -399,8 +399,8 @@ fn regression_dispatch_reserves_cost_before_the_worker_starts() {
     assert_eq!(counters.started, 1);
 }
 
-// "jobs stop running if there's a quiet pause". the manager quit as soon as
-// everything that had come in was done, even though more jobs were coming
+// "Jobs stop running if there's a quiet pause": the manager stopped once
+// every job that had arrived was done, even though more were still coming.
 #[test]
 fn regression_manager_keeps_running_through_a_quiet_period() {
     let jobs = (1..=4).map(|id| task(id, 10, 10)).collect();
@@ -423,4 +423,288 @@ fn regression_stop_needs_closed_arrivals_and_an_empty_policy() {
     assert!(!Solution::should_stop(&all_done, true, false));
     assert!(!Solution::should_stop(&all_done, false, true));
     assert!(Solution::should_stop(&all_done, true, true));
+}
+
+// ---------------------------------------------------------------------------
+// Tests for the new policy. Real runs take about 40 s and vary from run to
+// run, so `simulate` models the engine instead: jobs start immediately and
+// take exactly their requested time. This allows comparing policies on many
+// workloads in about a second.
+// ---------------------------------------------------------------------------
+
+use rand::{Rng, SeedableRng, rngs::StdRng};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+// Same kind of workload as the client's, but seeded so every test run gets the
+// same jobs (generate_workload is random each time). A share of `io_share`
+// jobs cost 10 and the rest 35; durations average 200 ms and arrival gaps
+// average `gap_ms`.
+fn seeded_workload(seed: u64, count: u32, io_share: f64, gap_ms: f64) -> Vec<(Task, u64)> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut exponential = |mean: f64| -mean * (1.0 - rng.random::<f64>()).ln();
+    let mut at_us = 0.0;
+    let mut jobs = Vec::new();
+    for id in 1..=count {
+        if id > 1 {
+            at_us += exponential(gap_ms * 1000.0);
+        }
+        let duration_ms = exponential(200.0).round().max(1.0) as u64;
+        let cost = if exponential(1.0) > -(1.0 - io_share).ln() {
+            35
+        } else {
+            10
+        };
+        jobs.push((task(id, cost, duration_ms), at_us as u64));
+    }
+    jobs
+}
+
+struct ModelRun {
+    makespan_ms: f64,
+    mean_wait_ms: f64,
+    // Task IDs in the order they were dispatched.
+    order: Vec<u32>,
+}
+
+// Runs `jobs` (task, arrival time in microseconds) through `policy` the way
+// the engine does, and checks the engine's rules on every dispatch.
+fn simulate(policy: &mut dyn Policy, jobs: &[(Task, u64)]) -> ModelRun {
+    // Events in time order. At equal times, finishes (0) come before arrivals (1).
+    let mut events = BinaryHeap::new();
+    for (index, (_, at)) in jobs.iter().enumerate() {
+        events.push(Reverse((*at, 1, index)));
+    }
+    let (mut slots, mut budget) = (NUM_WORKERS, CPU_BUDGET);
+    let (mut last_finish, mut total_wait, mut order) = (0, 0, Vec::new());
+    let mut arrivals_left = jobs.len();
+    while let Some(Reverse((now, kind, index))) = events.pop() {
+        let task = &jobs[index].0;
+        if kind == 0 {
+            slots += 1;
+            budget += task.cpu_cost;
+            last_finish = now;
+        } else {
+            arrivals_left -= 1;
+            policy.push(WaitingTask {
+                task: task.clone(),
+                arrived_at: Duration::from_micros(now),
+            });
+        }
+        loop {
+            let free = Capacity { slots, budget };
+            let Some(job) = policy.pop(free, Duration::from_micros(now)) else {
+                break;
+            };
+            assert!(free.fits(&job), "task {} does not fit", job.task.id);
+            let index = job.task.id as usize - 1;
+            assert_eq!(jobs[index].0.id, job.task.id);
+            slots -= 1;
+            budget -= job.task.cpu_cost;
+            total_wait += now - job.arrived_at.as_micros() as u64;
+            order.push(job.task.id);
+            events.push(Reverse((now + job.task.duration_ms * 1000, 0, index)));
+        }
+        let idle = slots == NUM_WORKERS;
+        assert!(
+            !(idle && arrivals_left == 0 && !policy.is_empty()),
+            "policy stalled with {} jobs waiting",
+            policy.len()
+        );
+    }
+    assert!(policy.is_empty());
+    let mut seen = order.clone();
+    seen.sort_unstable();
+    assert!(
+        seen.iter().copied().eq(1..=jobs.len() as u32),
+        "each job once"
+    );
+    ModelRun {
+        makespan_ms: last_finish as f64 / 1000.0,
+        mean_wait_ms: total_wait as f64 / 1000.0 / jobs.len().max(1) as f64,
+        order,
+    }
+}
+
+fn waiting(id: u32, cost: u32, duration_ms: u64) -> WaitingTask {
+    WaitingTask {
+        task: task(id, cost, duration_ms),
+        arrived_at: Duration::ZERO,
+    }
+}
+
+fn pop_id(policy: &mut Solution, slots: usize, budget: u32) -> Option<u32> {
+    policy
+        .pop(Capacity { slots, budget }, Duration::ZERO)
+        .map(|job| job.task.id)
+}
+
+#[test]
+fn policy_runs_a_job_that_fits_past_one_that_does_not() {
+    // Two Cpu jobs are running (6 workers and 30 budget free), so a third can't fit.
+    let mut policy = Solution::default();
+    policy.push(waiting(1, 35, 100));
+    policy.push(waiting(2, 10, 100));
+    assert_eq!(pop_id(&mut policy, 6, 30), Some(2));
+    assert_eq!(pop_id(&mut policy, 5, 20), None);
+    assert_eq!(policy.len(), 1);
+    assert_eq!(pop_id(&mut policy, 7, 65), Some(1));
+    assert!(policy.is_empty());
+}
+
+#[test]
+fn policy_packs_two_cpu_jobs_when_cpu_work_dominates() {
+    let mut policy = Solution::default();
+    for id in 1..=3 {
+        policy.push(waiting(id, 35, 100));
+    }
+    for id in 4..=7 {
+        policy.push(waiting(id, 10, 100));
+    }
+    // Io work 400 ms <= 1.5 x Cpu work 300 ms, so expect 2 Cpu + 3 Io = 100.
+    assert_eq!(pop_id(&mut policy, 8, 100), Some(1));
+    assert_eq!(pop_id(&mut policy, 7, 65), Some(2));
+    assert_eq!(pop_id(&mut policy, 6, 30), Some(4));
+    assert_eq!(pop_id(&mut policy, 5, 20), Some(5));
+    assert_eq!(pop_id(&mut policy, 4, 10), Some(6));
+    assert_eq!(pop_id(&mut policy, 3, 0), None);
+}
+
+#[test]
+fn policy_spreads_one_cpu_job_among_io_jobs_when_io_work_dominates() {
+    let mut policy = Solution::default();
+    for id in 1..=2 {
+        policy.push(waiting(id, 35, 100));
+    }
+    for id in 3..=12 {
+        policy.push(waiting(id, 10, 100));
+    }
+    // Io work 1000 ms > 3 x Cpu work 200 ms, so expect 1 Cpu + 6 Io = 95.
+    assert_eq!(pop_id(&mut policy, 8, 100), Some(1));
+    let mut free = (7, 65);
+    for id in 3..=8 {
+        assert_eq!(pop_id(&mut policy, free.0, free.1), Some(id));
+        free = (free.0 - 1, free.1 - 10);
+    }
+    assert_eq!(free, (1, 5));
+    assert_eq!(pop_id(&mut policy, 1, 5), None);
+}
+
+#[test]
+fn policy_saves_budget_for_a_cpu_job_instead_of_starving_it() {
+    let mut policy = Solution::default();
+    policy.push(waiting(1, 35, 100));
+    for id in 2..=4 {
+        policy.push(waiting(id, 10, 100));
+    }
+    // Seven Io jobs are running (70 budget) and no Cpu job. The policy should
+    // hold Io jobs back until the Cpu job fits instead of letting Io go first.
+    assert_eq!(pop_id(&mut policy, 1, 30), None);
+    assert_eq!(pop_id(&mut policy, 2, 40), Some(1));
+    assert_eq!(pop_id(&mut policy, 1, 5), None);
+    assert_eq!(pop_id(&mut policy, 2, 15), Some(2));
+}
+
+#[test]
+fn policy_keeps_arrival_order_within_a_class() {
+    let mut policy = Solution::default();
+    for (id, ms) in [(1, 500), (2, 5), (3, 50)] {
+        policy.push(waiting(id, 10, ms));
+    }
+    assert_eq!(pop_id(&mut policy, 8, 100), Some(1));
+    assert_eq!(pop_id(&mut policy, 7, 90), Some(2));
+    assert_eq!(pop_id(&mut policy, 6, 80), Some(3));
+}
+
+#[test]
+fn policy_never_returns_a_job_without_a_free_slot() {
+    let mut policy = Solution::default();
+    policy.push(waiting(1, 0, 10));
+    assert_eq!(pop_id(&mut policy, 0, 100), None);
+    assert_eq!(pop_id(&mut policy, 1, 0), Some(1));
+}
+
+#[test]
+fn model_policy_handles_other_cost_mixes() {
+    // Other cost mixes (like the client tests use, three costs, zero-cost jobs).
+    // Every job must be dispatched once, within the limits, without stalling.
+    let mixes: [&[u32]; 5] = [&[10], &[35], &[0, 60], &[10, 35, 60], &[0, 35]];
+    for (seed, mix) in mixes.iter().enumerate() {
+        let jobs: Vec<_> = seeded_workload(seed as u64, 300, 0.7, 20.0)
+            .into_iter()
+            .map(|(mut task, at)| {
+                task.cpu_cost = mix[task.id as usize % mix.len()];
+                (task, at)
+            })
+            .collect();
+        simulate(&mut Solution::default(), &jobs);
+    }
+}
+
+#[test]
+fn model_single_cost_runs_in_arrival_order() {
+    let jobs: Vec<_> = (1..=50).map(|id| (task(id, 10, 100), 0)).collect();
+    let run = simulate(&mut Solution::default(), &jobs);
+    assert!(run.order.iter().copied().eq(1..=50));
+}
+
+// 60 workloads like the client's. The policy must beat Baseline on every one and the average wait must not go up.
+#[test]
+fn model_solution_beats_baseline_on_client_workloads() {
+    let (mut saved, mut base_wait, mut wait) = (Vec::new(), 0.0, 0.0);
+    for seed in 0..60 {
+        let jobs = seeded_workload(seed, 1000, 0.7, 20.0);
+        let baseline = simulate(&mut Baseline::default(), &jobs);
+        let solution = simulate(&mut Solution::default(), &jobs);
+        assert!(
+            solution.makespan_ms < baseline.makespan_ms,
+            "seed {seed}: {} ms vs baseline {} ms",
+            solution.makespan_ms,
+            baseline.makespan_ms
+        );
+        saved.push(1.0 - solution.makespan_ms / baseline.makespan_ms);
+        base_wait += baseline.mean_wait_ms;
+        wait += solution.mean_wait_ms;
+    }
+    let mean_saved = saved.iter().sum::<f64>() / saved.len() as f64;
+    let worst = saved.iter().copied().fold(f64::INFINITY, f64::min);
+    println!(
+        "model: mean time saved {:.2}%, worst {:.2}%",
+        mean_saved * 100.0,
+        worst * 100.0
+    );
+    assert!(mean_saved > 0.06, "mean time saved {mean_saved}");
+    assert!(wait < base_wait);
+}
+
+// Other traffic more Cpu, more Io, faster or slower arrivals. The policy is tuned for the client's mix but shouldn't be slower anywhere else.
+#[test]
+fn model_solution_is_no_slower_than_baseline_on_other_traffic() {
+    for (io_share, gap_ms) in [(0.5, 20.0), (0.9, 20.0), (0.7, 10.0), (0.7, 40.0)] {
+        for seed in 0..15 {
+            let jobs = seeded_workload(100 + seed, 1000, io_share, gap_ms);
+            let baseline = simulate(&mut Baseline::default(), &jobs).makespan_ms;
+            let solution = simulate(&mut Solution::default(), &jobs).makespan_ms;
+            assert!(
+                solution <= baseline * 1.005,
+                "io {io_share}, gap {gap_ms}, seed {seed}: {solution} vs {baseline}"
+            );
+        }
+    }
+}
+
+// The policy in the real engine a mixed burst stays within the budget.
+#[test]
+fn engine_runs_mixed_burst_with_solution() {
+    let jobs = seeded_workload(7, 60, 0.7, 0.0)
+        .into_iter()
+        .map(|(mut task, _)| {
+            task.duration_ms = task.duration_ms.min(40);
+            task
+        })
+        .collect();
+    let report = run_tasks(jobs, Duration::ZERO);
+    assert_eq!(report.counters.completed, 60);
+    assert!(report.counters.peak_cpu <= CPU_BUDGET);
+    assert!(peak_executing(&report).1 <= CPU_BUDGET);
 }
